@@ -66,7 +66,7 @@ index fa488b7..db9beac 100644
  		"smartctl_device_state",
  		"Device state (0=active, 1=standby, 2=sleep, 3=dst, 4=offline, 5=sct)",
 diff --git a/readjson.go b/readjson.go
-index 4e389e1..5467839 100644
+index 4e389e1..7664cc7 100644
 --- a/readjson.go
 +++ b/readjson.go
 @@ -11,6 +11,8 @@
@@ -162,11 +162,21 @@ index 4e389e1..5467839 100644
  func init() {
  	jsonCache.Store("", JSONCache{})
  }
-@@ -73,12 +143,19 @@ func readSMARTctl(logger *slog.Logger, device Device, wg *sync.WaitGroup) {
- 	}
+@@ -68,17 +138,26 @@ func readSMARTctl(logger *slog.Logger, device Device, wg *sync.WaitGroup) {
+ 
+ 	logger.Debug("Calling smartctl with args", "args", strings.Join(smartctlArgs, " "))
+ 	out, err := exec.Command(*smartctlPath, smartctlArgs...).Output()
+-	if err != nil {
+-		logger.Warn("S.M.A.R.T. output reading", "err", err, "device", device)
+-	}
  	// Accommodate a smartmontools pre-7.3 bug
  	json := parseJSON(strings.TrimPrefix(string(out), "  Pending defect count:"))
-+	if isPowerModeSkip(json) {
++	skipped := isPowerModeSkip(json)
++	if err != nil && !skipped {
++		// smartctl exits non-zero for a skipped drive too (status 2); that is not worth a warning on every poll.
++		logger.Warn("S.M.A.R.T. output reading", "err", err, "device", device)
++	}
++	if skipped {
 +		// Not an error: the drive is asleep and smartctl left it alone.
 +		logger.Debug("Device skipped for its power mode", "device", device)
 +		recordPoll(device, true, false, time.Now())
@@ -182,6 +192,19 @@ index 4e389e1..5467839 100644
  }
  
  func readSMARTctlDevices(logger *slog.Logger) gjson.Result {
+@@ -126,7 +205,11 @@ func readData(logger *slog.Logger, device Device) gjson.Result {
+ 
+ 	cacheValue, found := jsonCache.Load(device)
+ 	if !found {
+-		logger.Warn("device not found", "device", device)
++		// A drive that is asleep and has never been read has nothing cached. That is expected and is
++		// what smartctl_device_standby reports, so it is not logged on every scrape.
++		if !loadDeviceState(device).Standby {
++			logger.Warn("device not found", "device", device)
++		}
+ 		return gjson.Result{}
+ 	}
+ 	return cacheValue.(JSONCache).JSON
 diff --git a/readjson_standby_test.go b/readjson_standby_test.go
 new file mode 100644
 index 0000000..54e886f

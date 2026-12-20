@@ -1,0 +1,23 @@
+# One container per host, as a Portainer stack. smartctl needs raw device access,
+# hence privileged and root. The exporter polls every 60 s and leaves drives that
+# are in standby alone (--smartctl.powermode-check=standby is the default), so it
+# does not wake them.
+services:
+  smartctl-exporter:
+    image: bdelima/smartctl-exporter:latest
+    container_name: smartctl-exporter
+    restart: unless-stopped
+    privileged: true
+    user: root
+    ports:
+      - "9633:9633"
+    # By default every drive smartctl --scan finds is monitored. To pick drives, add for example:
+    # command:
+    #   - --smartctl.device-include=nvme0
+    #   - --smartctl.device-exclude=loop
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9633/metrics"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s

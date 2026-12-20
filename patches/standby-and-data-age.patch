@@ -1,0 +1,321 @@
+diff --git a/main.go b/main.go
+index df5dd31..d4ca927 100644
+--- a/main.go
++++ b/main.go
+@@ -11,6 +11,8 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++// Modified from upstream by github.com/bdelima/smartctl-exporter: this file emits the standby and last-read gauges.
++
+ package main
+ 
+ import (
+@@ -80,6 +82,8 @@ func (i *SMARTctlManagerCollector) Describe(ch chan<- *prometheus.Desc) {
+ 	ch <- metricDeviceBytesWritten
+ 	ch <- metricDeviceSmartStatus
+ 	ch <- metricDeviceExitStatus
++	ch <- metricDeviceStandby
++	ch <- metricDeviceLastReadTimestamp
+ 	ch <- metricDeviceState
+ 	ch <- metricDeviceStatistics
+ 	ch <- metricDeviceErrorLogCount
+@@ -103,6 +107,8 @@ func (i *SMARTctlManagerCollector) Collect(ch chan<- prometheus.Metric) {
+ 	i.mutex.Lock()
+ 	refreshAllDevices(i.logger, i.Devices)
+ 	for _, device := range i.Devices {
++		// Before the json.Exists() check: a drive that was never read, because it is asleep, still reports.
++		collectDeviceState(ch, device)
+ 		json := readData(i.logger, device)
+ 		if json.Exists() {
+ 			info.SetJSON(json)
+diff --git a/metrics.go b/metrics.go
+index fa488b7..db9beac 100644
+--- a/metrics.go
++++ b/metrics.go
+@@ -11,6 +11,8 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++// Modified from upstream by github.com/bdelima/smartctl-exporter: this file adds the standby and last-read metric descriptions.
++
+ package main
+ 
+ import (
+@@ -226,6 +228,22 @@ var (
+ 		},
+ 		nil,
+ 	)
++	metricDeviceStandby = prometheus.NewDesc(
++		"smartctl_device_standby",
++		"1 if the latest poll skipped the device because of --smartctl.powermode-check (it is in standby or a deeper power mode), 0 otherwise",
++		[]string{
++			"device",
++		},
++		nil,
++	)
++	metricDeviceLastReadTimestamp = prometheus.NewDesc(
++		"smartctl_device_last_read_timestamp_seconds",
++		"Unix time of the last successful read of the device, 0 if it has not been read since the exporter started",
++		[]string{
++			"device",
++		},
++		nil,
++	)
+ 	metricDeviceState = prometheus.NewDesc(
+ 		"smartctl_device_state",
+ 		"Device state (0=active, 1=standby, 2=sleep, 3=dst, 4=offline, 5=sct)",
+diff --git a/readjson.go b/readjson.go
+index 4e389e1..5467839 100644
+--- a/readjson.go
++++ b/readjson.go
+@@ -11,6 +11,8 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++// Modified from upstream by github.com/bdelima/smartctl-exporter: this file adds the standby state and last-read time.
++
+ package main
+ 
+ import (
+@@ -22,6 +24,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/prometheus/client_golang/prometheus"
+ 	"github.com/tidwall/gjson"
+ )
+ 
+@@ -33,8 +36,75 @@ type JSONCache struct {
+ 
+ var (
+ 	jsonCache sync.Map
++	// deviceStates holds, per device, what the last poll of it found. It is kept apart from
++	// jsonCache because a skipped or failed poll never reaches jsonCache.
++	deviceStates sync.Map
+ )
+ 
++// deviceState is what the most recent polls of one device found.
++type deviceState struct {
++	// Standby is true when the latest poll was skipped because of --nocheck (the drive is
++	// in the power mode that --smartctl.powermode-check names, or in a deeper one).
++	Standby bool
++	// LastRead is when a poll last succeeded. The zero time means never since the exporter started.
++	LastRead time.Time
++}
++
++// isPowerModeSkip reports whether smartctl skipped the device because of --nocheck.
++// smartctl then exits with bit 1 set (the same bit as "device open failed"), prints an
++// informational message "Device is in STANDBY mode, exit(2)" and, for ATA drives, adds
++// power_mode.name to the JSON. A real open failure carries an error message instead.
++func isPowerModeSkip(json gjson.Result) bool {
++	if json.Get("smartctl.exit_status").Int()&(1<<1) == 0 {
++		return false
++	}
++	skipped := json.Get("power_mode.name").Exists()
++	for _, message := range json.Get("smartctl.messages").Array() {
++		if message.Get("severity").String() == "error" {
++			return false
++		}
++		if strings.HasPrefix(message.Get("string").String(), "Device is in ") {
++			skipped = true
++		}
++	}
++	return skipped
++}
++
++// recordPoll stores what a poll of the device found. A skipped poll marks the device as in
++// standby and keeps the time of the last good read. A good poll clears the mark and sets the
++// time. Any other failure clears the mark and keeps the time, so a drive that cannot be read
++// shows up as ageing data, not as a sleeping drive.
++func recordPoll(device Device, skipped bool, ok bool, now time.Time) {
++	state := loadDeviceState(device)
++	state.Standby = skipped
++	if ok {
++		state.LastRead = now
++	}
++	deviceStates.Store(device, state)
++}
++
++// collectDeviceState emits the standby and last-read gauges for one configured device.
++func collectDeviceState(ch chan<- prometheus.Metric, device Device) {
++	state := loadDeviceState(device)
++	standby := 0.0
++	if state.Standby {
++		standby = 1
++	}
++	lastRead := 0.0
++	if !state.LastRead.IsZero() {
++		lastRead = float64(state.LastRead.UnixNano()) / 1e9
++	}
++	ch <- prometheus.MustNewConstMetric(metricDeviceStandby, prometheus.GaugeValue, standby, device.Label)
++	ch <- prometheus.MustNewConstMetric(metricDeviceLastReadTimestamp, prometheus.GaugeValue, lastRead, device.Label)
++}
++
++func loadDeviceState(device Device) deviceState {
++	if value, found := deviceStates.Load(device); found {
++		return value.(deviceState)
++	}
++	return deviceState{}
++}
++
+ func init() {
+ 	jsonCache.Store("", JSONCache{})
+ }
+@@ -73,12 +143,19 @@ func readSMARTctl(logger *slog.Logger, device Device, wg *sync.WaitGroup) {
+ 	}
+ 	// Accommodate a smartmontools pre-7.3 bug
+ 	json := parseJSON(strings.TrimPrefix(string(out), "  Pending defect count:"))
++	if isPowerModeSkip(json) {
++		// Not an error: the drive is asleep and smartctl left it alone.
++		logger.Debug("Device skipped for its power mode", "device", device)
++		recordPoll(device, true, false, time.Now())
++		return
++	}
+ 	rcOk := resultCodeIsOk(logger, device, json.Get("smartctl.exit_status").Int())
+ 	jsonOk := jsonIsOk(logger, json)
+ 	logger.Debug("Collected S.M.A.R.T. json data", "device", device, "duration", time.Since(start))
+ 	if rcOk && jsonOk {
+ 		jsonCache.Store(device, JSONCache{JSON: json, LastCollect: time.Now()})
+ 	}
++	recordPoll(device, false, rcOk && jsonOk, time.Now())
+ }
+ 
+ func readSMARTctlDevices(logger *slog.Logger) gjson.Result {
+diff --git a/readjson_standby_test.go b/readjson_standby_test.go
+new file mode 100644
+index 0000000..54e886f
+--- /dev/null
++++ b/readjson_standby_test.go
+@@ -0,0 +1,131 @@
++// Tests for the standby state and last-read time added on top of upstream.
++// Licensed under the Apache License, Version 2.0 (see LICENSE).
++
++package main
++
++import (
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/prometheus/client_golang/prometheus"
++	dto "github.com/prometheus/client_model/go"
++)
++
++// What smartctl 7.x prints for a drive it skipped because of --nocheck=standby.
++const standbyJSON = `{"smartctl":{"exit_status":2,"messages":[{"string":"Device is in STANDBY mode, exit(2)","severity":"information"}]},"power_mode":{"ata_value":0,"name":"STANDBY"}}`
++
++// A skip reported only through the message (no power_mode block), as for the OS-level standby check.
++const standbyOSJSON = `{"smartctl":{"exit_status":2,"messages":[{"string":"Device is in STANDBY (OS) mode, exit(2)","severity":"information"}]}}`
++
++// A device that could not be opened: the same exit-status bit, but an error message.
++const openFailedJSON = `{"smartctl":{"exit_status":2,"messages":[{"string":"/dev/sdz: Unable to detect device type","severity":"error"}]}}`
++
++// An awake drive that was read: power_mode is present but nothing was skipped.
++const awakeJSON = `{"smartctl":{"exit_status":0},"power_mode":{"ata_value":255,"name":"ACTIVE or IDLE"}}`
++
++func TestIsPowerModeSkip(t *testing.T) {
++	tests := []struct {
++		name string
++		json string
++		want bool
++	}{
++		{"standby skip", standbyJSON, true},
++		{"standby skip, message only", standbyOSJSON, true},
++		{"open failure", openFailedJSON, false},
++		{"awake drive", awakeJSON, false},
++		{"awake drive with an unrelated exit bit", `{"smartctl":{"exit_status":64},"power_mode":{"name":"ACTIVE or IDLE"}}`, false},
++		{"exit bit 1 with no message and no power_mode", `{"smartctl":{"exit_status":2}}`, false},
++		{"standby message beside an error message", `{"smartctl":{"exit_status":2,"messages":[{"string":"Device is in STANDBY mode, exit(2)","severity":"information"},{"string":"boom","severity":"error"}]}}`, false},
++		{"empty output", ``, false},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			if got := isPowerModeSkip(parseJSON(test.json)); got != test.want {
++				t.Errorf("isPowerModeSkip = %v, want %v", got, test.want)
++			}
++		})
++	}
++}
++
++func TestRecordPollTracksStandbyAndLastRead(t *testing.T) {
++	device := Device{Name: "/dev/disk/by-id/test-record-poll", Type: "auto", Label: "test-record-poll"}
++	t0 := time.Unix(1_700_000_000, 0)
++
++	if state := loadDeviceState(device); state.Standby || !state.LastRead.IsZero() {
++		t.Fatalf("a device never polled should read as zero, got %+v", state)
++	}
++
++	recordPoll(device, true, false, t0) // asleep from the start
++	if state := loadDeviceState(device); !state.Standby || !state.LastRead.IsZero() {
++		t.Errorf("never-read sleeping drive: want standby and no read time, got %+v", state)
++	}
++
++	recordPoll(device, false, true, t0.Add(time.Minute)) // woke up and was read
++	state := loadDeviceState(device)
++	if state.Standby || !state.LastRead.Equal(t0.Add(time.Minute)) {
++		t.Errorf("after a good read: want awake and read time set, got %+v", state)
++	}
++
++	recordPoll(device, true, false, t0.Add(2*time.Minute)) // asleep again: the read time stays
++	state = loadDeviceState(device)
++	if !state.Standby || !state.LastRead.Equal(t0.Add(time.Minute)) {
++		t.Errorf("asleep again: want standby and the old read time, got %+v", state)
++	}
++
++	recordPoll(device, false, false, t0.Add(3*time.Minute)) // a real failure: not standby, read time stays
++	state = loadDeviceState(device)
++	if state.Standby || !state.LastRead.Equal(t0.Add(time.Minute)) {
++		t.Errorf("after a failure: want not standby and the old read time, got %+v", state)
++	}
++}
++
++func TestCollectDeviceStateEmitsBothGauges(t *testing.T) {
++	device := Device{Name: "/dev/disk/by-id/test-collect", Type: "auto", Label: "test-collect"}
++
++	got := collectOne(t, device)
++	if got["smartctl_device_standby"] != 0 || got["smartctl_device_last_read_timestamp_seconds"] != 0 {
++		t.Errorf("a device never polled should report 0 and 0, got %v", got)
++	}
++
++	recordPoll(device, true, false, time.Unix(1_700_000_000, 0))
++	got = collectOne(t, device)
++	if got["smartctl_device_standby"] != 1 || got["smartctl_device_last_read_timestamp_seconds"] != 0 {
++		t.Errorf("a never-read sleeping drive should report standby 1 and read time 0, got %v", got)
++	}
++
++	recordPoll(device, false, true, time.Unix(1_700_000_100, 0))
++	got = collectOne(t, device)
++	if got["smartctl_device_standby"] != 0 || got["smartctl_device_last_read_timestamp_seconds"] != 1_700_000_100 {
++		t.Errorf("a read drive should report standby 0 and its read time, got %v", got)
++	}
++}
++
++// collectOne runs collectDeviceState and returns the metric values by metric name.
++func collectOne(t *testing.T, device Device) map[string]float64 {
++	t.Helper()
++	ch := make(chan prometheus.Metric, 8)
++	collectDeviceState(ch, device)
++	close(ch)
++	out := map[string]float64{}
++	for metric := range ch {
++		var pb dto.Metric
++		if err := metric.Write(&pb); err != nil {
++			t.Fatal(err)
++		}
++		labels := pb.GetLabel()
++		if len(labels) != 1 || labels[0].GetName() != "device" || labels[0].GetValue() != device.Label {
++			t.Errorf("want one device=%q label, got %v", device.Label, labels)
++		}
++		desc := metric.Desc().String()
++		for _, name := range []string{"smartctl_device_last_read_timestamp_seconds", "smartctl_device_standby"} {
++			if strings.Contains(desc, `fqName: "`+name+`"`) {
++				out[name] = pb.GetGauge().GetValue()
++			}
++		}
++	}
++	if len(out) != 2 {
++		t.Errorf("want both gauges, got %v", out)
++	}
++	return out
++}

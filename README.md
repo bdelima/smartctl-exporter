@@ -51,10 +51,16 @@ number) until it is first read, so there is nothing to map a kernel name to a dr
 put (any `--smartctl.device` flag turns the scan off):
 
 ```yaml
+    volumes:
+      - /dev/disk:/dev/disk:ro   # the by-id names are udev symlinks; a privileged container does not get them by itself
     command:
       - --smartctl.device=/dev/disk/by-id/ata-EXAMPLE_MODEL_SERIAL
       - --smartctl.device=/dev/disk/by-id/nvme-EXAMPLE_MODEL_SERIAL
 ```
+
+Each NVMe drive has two by-id names (one ends in `_1`) that point at the same drive; list only one, or the drive is polled twice and exported twice. Skip the
+`nvme-eui.*` and `*-part*` names as well. Checked on a host with six SATA HDDs and two NVMe drives: the labels come out as the id, and the sleeping HDDs report
+`smartctl_device_standby 1` under their ids.
 
 To show friendlier names such as `disk1`, relabel in Prometheus (`metric_relabel_configs`); that is outside this image.
 

@@ -1,9 +1,12 @@
 # Builds prometheus-community/smartctl_exporter from source at a pinned ref, applies the
 # patches in patches/ (standby state and last-read time), and publishes the result as
 # bdelima/smartctl-exporter. Upstream's own image is not used: it has neither metric.
-# See README.md for how to move the pin.
+# The scheduled workflow (.github/workflows/auto-build-publish.yml) builds the newest stable upstream release and passes
+# the two build arguments below; the defaults are only for a build by hand. See README.md.
 
-FROM golang:1.26-bookworm AS build
+# The Go version upstream's go.mod asks for (major.minor); the workflow reads it from the release being built.
+ARG GO_VERSION=1.26
+FROM golang:${GO_VERSION}-bookworm AS build
 WORKDIR /src
 # A release tag or a full commit hash, never a branch: a build here must always match a known upstream state.
 ARG SMARTCTL_EXPORTER_REF=v0.15.0

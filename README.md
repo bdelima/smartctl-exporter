@@ -50,22 +50,33 @@ relabel in Prometheus (`metric_relabel_configs`); that is outside this image.
 
 ## Versions and releases
 
-`VERSION` is this repository's version, not upstream's. The upstream release the image is built from is the `SMARTCTL_EXPORTER_REF` build argument in the
-`Dockerfile` (a release tag or a full commit hash, never a branch), and it is written into the image's `smartctl_exporter` version string and description label.
+The image follows upstream. A scheduled workflow (daily at 06:17 UTC, `.github/workflows/auto-build-publish.yml`) finds the newest stable
+`prometheus-community/smartctl_exporter` release. If `bdelima/smartctl-exporter:<that version>` is not on Docker Hub yet, it builds the release with the
+patch applied (the Dockerfile runs `go vet` and the tests), smoke-tests it, pushes `<version>` and `latest`, and creates a GitHub Release. Otherwise the run
+does nothing. The Go version for the build comes from upstream's `go.mod` at that release. Images are linux/amd64.
 
-Releases are cut by the code session only: bump `VERSION` in a reviewed PR and merge it; the release workflow does the rest, after approval in the `release`
-Environment. Changes reach `main` only through pull requests.
+If a new upstream release breaks the patch, its tests, or needs a Go version that is not available yet, nothing is published and the workflow opens an
+issue. Fix it as below. The previous image stays in place.
 
-### Moving the pin
+What does not rebuild by itself: a new `alpine:3` or smartmontools build with no new upstream release. Rebuild with the workflow's `force` input
+(Actions, Build and publish, Run workflow) to pick those up; the force run replaces the existing `<version>` and `latest` tags.
 
-1. Clone upstream at the new ref: `git clone --branch <new tag> https://github.com/prometheus-community/smartctl_exporter.git`
-2. From this repository, check that the patch still applies: `git -C <clone> apply --check <path to>/patches/standby-and-data-age.patch`
-3. If it does not, redo the edits by hand in the clone (the patch touches `main.go`, `metrics.go`, `readjson.go` and adds `readjson_standby_test.go`),
-   then regenerate the file with `git diff` (including the new file) and replace the one in `patches/`.
-4. Change `SMARTCTL_EXPORTER_REF` in the `Dockerfile` (both places), open a PR, and let CI build the image (it runs `go vet` and the tests), then bump `VERSION`.
-5. Check the Go version in upstream's `go.mod` against the `golang:` tag in the `Dockerfile`.
+Run the workflow by hand from the Actions tab: `tag` builds a specific upstream tag (for example `v0.15.0`), `force` rebuilds a version that is already
+published (after changing the patch or the Dockerfile), `dry_run` builds and tests without pushing.
 
-A scheduled build that tracks upstream is deliberately not set up.
+Image versions are upstream's (`0.15.0`). The `0.1.0` image and release came from this repository's first, hand-pinned setup and stay as history. Changes
+to this repository reach `main` only through pull requests, and merging one does not publish anything; use `force` for that.
+
+### When the patch no longer applies
+
+1. Clone upstream at the new tag: `git clone --branch <new tag> https://github.com/prometheus-community/smartctl_exporter.git`
+2. Check the patch: `git -C <clone> apply --check <path to>/patches/standby-and-data-age.patch`
+3. If it fails, redo the edits by hand in the clone (the patch touches `main.go`, `metrics.go`, `readjson.go` and adds `readjson_standby_test.go`), then
+   regenerate the file with `git diff` (including the new file) and replace the one in `patches/`.
+4. Open a PR. CI builds the newest upstream release with the patch, running `go vet` and the tests. Merge it, then run the workflow with `tag` set to the
+   release that failed and `force` on if a tag for it was ever pushed.
+
+The `Dockerfile` defaults (`SMARTCTL_EXPORTER_REF`, `GO_VERSION`) only matter for a build by hand; the workflows pass the real values.
 
 ## License
 

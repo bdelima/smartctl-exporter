@@ -1,0 +1,165 @@
+name: Build and publish
+
+# Builds the exporter for the newest stable upstream prometheus-community/smartctl_exporter release (or a tag you
+# pick) with the patch in patches/ applied, and publishes it to Docker Hub as bdelima/smartctl-exporter:<upstream
+# version> and :latest. The image version is upstream's version.
+#
+#   - Daily at 06:17 UTC (and on demand): find the newest stable upstream release. If bdelima/smartctl-exporter:<version>
+#     is already on Docker Hub, do nothing, so most runs are a cheap no-op.
+#   - The image is built (the Dockerfile applies the patch, then runs go vet and go test), smoke-tested, and only then pushed.
+#   - If the patch no longer applies or the tests fail on a new upstream release, nothing is published and an issue is opened.
+#   - A change to this repository (the patch, the Dockerfile) without a new upstream release is published with the
+#     `force` input, which also replaces the existing tags.
+#
+# Runs unattended on purpose. The `release` Environment is restricted to the main branch, has no required
+# reviewer, and holds the Docker Hub secrets, so a workflow run from any other branch cannot read them.
+# One-time setup (done by the user, never by a session):
+#   gh secret set DOCKERHUB_USERNAME --env release --repo bdelima/smartctl-exporter
+#   gh secret set DOCKERHUB_TOKEN    --env release --repo bdelima/smartctl-exporter
+# Use a Docker Hub token scoped to this one image (Read & Write, no Delete).
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream tag to build (for example v0.15.0). Leave blank for the newest stable release."
+        required: false
+        default: ""
+      force:
+        description: "Rebuild and push even if this version is already on Docker Hub (for example after changing the patch)"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Build and test only; do not push"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-publish
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write   # creates the GitHub Release
+      issues: write     # opens an issue when a scheduled build fails
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve the upstream release
+        id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: scripts/resolve-upstream.sh "$TAG"
+
+      - name: Already published?
+        id: pub
+        env:
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          if [[ "$FORCE" == "true" ]]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"; echo "force=true: building regardless"; exit 0
+          fi
+          code="$(curl -s -o /dev/null -w '%{http_code}' \
+            "https://hub.docker.com/v2/repositories/bdelima/smartctl-exporter/tags/${{ steps.up.outputs.version }}")"
+          if [[ "$code" == "200" ]]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "bdelima/smartctl-exporter:${{ steps.up.outputs.version }} is already on Docker Hub: nothing to do"
+          elif [[ "$code" == "404" ]]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docker Hub answered HTTP ${code:-none}; not treating that as 'not published'" >&2
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: steps.pub.outputs.needed == 'true'
+
+      - name: Build (patch applied, go vet and go test run inside the build)
+        if: steps.pub.outputs.needed == 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: smartctl-exporter-test:release
+          build-args: |
+            SMARTCTL_EXPORTER_REF=${{ steps.up.outputs.upstream_tag }}
+            GO_VERSION=${{ steps.up.outputs.go_version }}
+            VERSION=${{ steps.up.outputs.version }}
+            REVISION=${{ github.sha }}
+
+      - name: Smoke test (the binary starts and reports the upstream version)
+        if: steps.pub.outputs.needed == 'true'
+        run: |
+          out="$(docker run --rm smartctl-exporter-test:release --version 2>&1)"
+          echo "$out"
+          grep -q "${{ steps.up.outputs.upstream_tag }}" <<<"$out"
+          docker run --rm --entrypoint smartctl smartctl-exporter-test:release --version | head -n 1
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: steps.pub.outputs.needed == 'true' && github.event.inputs.dry_run != 'true'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        if: steps.pub.outputs.needed == 'true' && github.event.inputs.dry_run != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            SMARTCTL_EXPORTER_REF=${{ steps.up.outputs.upstream_tag }}
+            GO_VERSION=${{ steps.up.outputs.go_version }}
+            VERSION=${{ steps.up.outputs.version }}
+            REVISION=${{ github.sha }}
+          tags: |
+            bdelima/smartctl-exporter:${{ steps.up.outputs.version }}
+            bdelima/smartctl-exporter:latest
+
+      - name: GitHub Release
+        # Created LAST, after the image is pushed, so a failed build never leaves a release with no image behind it.
+        if: steps.pub.outputs.needed == 'true' && github.event.inputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.up.outputs.version }}" >/dev/null 2>&1; then
+            echo "release ${{ steps.up.outputs.version }} exists already"
+          else
+            gh release create "${{ steps.up.outputs.version }}" --target "${{ github.sha }}" \
+              --title "${{ steps.up.outputs.version }}" \
+              --notes "Image bdelima/smartctl-exporter:${{ steps.up.outputs.version }}: upstream prometheus-community/smartctl_exporter ${{ steps.up.outputs.upstream_tag }} with patches/standby-and-data-age.patch applied. Built from this repository at ${{ github.sha }}."
+          fi
+
+      - name: Open an issue when a scheduled build fails
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title="Scheduled build failed for upstream ${{ steps.up.outputs.upstream_tag }}"
+          if [[ -z "${{ steps.up.outputs.upstream_tag }}" ]]; then title="Scheduled build failed before the upstream release was resolved"; fi
+          if [[ -z "$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')" ]]; then
+            gh issue create --title "$title" \
+              --body "The scheduled build failed, so nothing was published: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}. Most likely the patch no longer applies to the new upstream release, its tests fail, or the Go version it needs is not available yet. See the README, \"Moving the pin\"."
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### smartctl-exporter"
+            echo "- upstream: \`${{ steps.up.outputs.upstream_tag }}\` (Go ${{ steps.up.outputs.go_version }})"
+            if [[ "${{ steps.pub.outputs.needed }}" == "false" ]]; then echo "- already on Docker Hub: skipped"; fi
+            if [[ "${{ github.event.inputs.dry_run }}" == "true" ]]; then echo "- dry run: built and tested, not pushed"; fi
+          } >> "$GITHUB_STEP_SUMMARY"

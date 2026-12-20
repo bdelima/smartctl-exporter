@@ -11,10 +11,12 @@ services:
     user: root
     ports:
       - "9633:9633"
-    # By default every drive smartctl --scan finds is monitored. To pick drives, add for example:
+    # By default every drive smartctl --scan finds is monitored, labeled by kernel name (sda, nvme0), which can change
+    # between boots. To label by a stable id instead, list the drives (any --smartctl.device turns the scan off):
     # command:
-    #   - --smartctl.device-include=nvme0
-    #   - --smartctl.device-exclude=loop
+    #   - --smartctl.device=/dev/disk/by-id/ata-EXAMPLE_MODEL_SERIAL
+    #   - --smartctl.device=/dev/disk/by-id/nvme-EXAMPLE_MODEL_SERIAL
+    # To pick from the scan instead: --smartctl.device-include=nvme0 or --smartctl.device-exclude=loop
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9633/metrics"]
       interval: 60s

@@ -32,8 +32,8 @@ adds `power_mode.name` to the JSON. A drive that could not be opened gets an err
 no message has severity `error`, and one of the two skip signs is present. A real failure leaves standby at 0 and the last-read time stops advancing, so it
 shows up as ageing data. NVMe drives are not affected by `--nocheck` (smartctl documents it for ATA and SCSI), so they report standby 0.
 
-The patch also stops upstream from logging an error each poll for a sleeping drive ("Device open failed ... or device is in a low-power mode"); that is
-now a debug line.
+The patch also stops upstream from logging, on every poll and scrape, an error ("Device open failed ... or device is in a low-power mode"), a warning for
+smartctl's exit status 2 and a "device not found" warning for a sleeping drive; a skipped drive is now one debug line.
 
 **Verified so far:** the patch applies to the pinned ref, and `go vet` and the unit tests (the classification of smartctl output, the state tracking and
 the emitted gauges) run in the image build. The smartctl behavior above is from reading smartmontools 7.5 source. **Not verified:** a poll of a real
@@ -45,8 +45,18 @@ See [`docker-compose.example.yml`](docker-compose.example.yml). It needs `privil
 on port 9633. By default every drive `smartctl --scan` finds is monitored; the upstream flags (`--smartctl.device-include`, `--smartctl.interval`,
 `--smartctl.powermode-check` and the rest) work unchanged, since arguments after the image name go to the exporter.
 
-The `device` label is the drive's name with `/dev/` and `disk/by-id/` removed, so a drive configured by id is labeled by id. To show friendlier names,
-relabel in Prometheus (`metric_relabel_configs`); that is outside this image.
+The `device` label is the drive's name with `/dev/` and `disk/by-id/` removed. With no `--smartctl.device` flag the exporter scans, and the labels are the
+kernel names (`sda`, `nvme0`), which can change between boots. A drive that is asleep when the exporter starts has no `smartctl_device` info metric (no serial
+number) until it is first read, so there is nothing to map a kernel name to a drive. Give the drives explicitly by id instead, so the label is the id and stays
+put (any `--smartctl.device` flag turns the scan off):
+
+```yaml
+    command:
+      - --smartctl.device=/dev/disk/by-id/ata-EXAMPLE_MODEL_SERIAL
+      - --smartctl.device=/dev/disk/by-id/nvme-EXAMPLE_MODEL_SERIAL
+```
+
+To show friendlier names such as `disk1`, relabel in Prometheus (`metric_relabel_configs`); that is outside this image.
 
 ## Versions and releases
 

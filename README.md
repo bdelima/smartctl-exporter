@@ -51,7 +51,7 @@ Or as a stack: see [`docker-compose.example.yml`](docker-compose.example.yml). O
 - **Needs:** `privileged: true` and root, so smartctl can reach the drives. Only the privileged setup has been tested. The image is linux/amd64 only.
 - **Port:** 9633 (upstream's default). Change it with `--web.listen-address`.
 - **Tags:** `<upstream version>` (for example `0.15.0`) and `latest`. Pin a version if you do not want to follow upstream automatically.
-- **Healthcheck:** the compose example probes `/metrics` with `wget` from the Alpine base. The healthcheck has not been run in this image yet.
+- **Healthcheck:** the compose example probes `/metrics` with `wget` from the Alpine base. The healthcheck is verified: on the naples stack the container reports `(healthy)`.
 - **Default scope:** every drive `smartctl --scan` finds. See [Drive labels](#drive-labels) for listing the drives by id instead.
 
 ## Metrics
@@ -189,7 +189,7 @@ On a host with six 14 TB WD SATA HDDs and two NVMe drives, using the published i
 Automatically, on every image build: the patch applies to the upstream release, `go vet` and the tests pass (the classification of smartctl output, the state
 tracking and the emitted gauges), and the binary reports the upstream version.
 
-**Not tested:** other drive models and controllers (RAID cards, USB bridges, SAS), the compose healthcheck, running without `privileged`, other CPU
+**Not tested:** other drive models and controllers (RAID cards, USB bridges, SAS), running without `privileged`, other CPU
 architectures, and a drive that fails to open for a real reason (covered by a unit test only).
 
 ## Troubleshooting
